@@ -1,0 +1,218 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Poseidon - Lambda de vehiculos (poseidon-vehiculos-prod). PUBLICA EN SQS (cola RNDC).
+  Se integra a la infraestructura EXISTENTE (POSEIDON-GUIA-DESPLIEGUE-LAMBDAS.md): no crea API, VPC,
+  RDS, NAT, User Pool ni Amplify. Solo crea la funcion, su rol, su log group, la integracion y las
+  rutas en la API poseidon-api-prod. Sirve de molde para las demas lambdas HTTP.
+
+Parameters:
+  # --- Infraestructura existente (valores del inventario, seccion 2 de la guia) ---
+  ApiId:
+    Type: String
+    Default: 5e8cpcgbwl
+    Description: ID de la API HTTP existente poseidon-api-prod.
+  AuthorizerId:
+    Type: String
+    Default: s4umqq
+    Description: ID del autorizador JWT existente (poseidon-cognito-authorizer). Ver - aws apigatewayv2 get-authorizers --api-id 5e8cpcgbwl
+  SubnetIds:
+    Type: CommaDelimitedList
+    Default: subnet-030af59e291a2a71a,subnet-092e8abf56c9d9ecf
+    Description: Subredes privadas A y B.
+  SecurityGroupId:
+    Type: String
+    Default: sg-0f15e6948d4b19121
+    Description: ID de poseidon-sg-lambda (sg-0f15e6948d4b19121, el mismo de lambda-poseidon-me-prod).
+  RdsCaLayerArn:
+    Type: String
+    Default: arn:aws:lambda:us-east-1:650251704076:layer:poseidon-rds-ca:1
+    Description: Capa con el certificado de RDS (/opt/certs/global-bundle.pem).
+  # --- Base de datos y autenticacion ---
+  DbHost:
+    Type: String
+    Default: database-pseidon.ctiw48myq04p.us-east-1.rds.amazonaws.com
+    Description: Endpoint del RDS (conexion directa). Se entrega en la variable DB_PROXY_HOST.
+  DbName:
+    Type: String
+    Default: poseidon
+  DbAppSecretArn:
+    Type: String
+    Description: ARN COMPLETO (con sufijo aleatorio) del secreto poseidon/db/app con {"username","password"} de poseidon_app.
+  CognitoUserPoolId:
+    Type: String
+    Default: us-east-1_YJdKEkmQ2
+  CognitoClientId:
+    Type: String
+    Description: Client ID real de poseidon-web.
+  # --- Ejecucion (usar los mismos valores que poseidon-me-prod) ---
+  Runtime:
+    Type: String
+    Default: nodejs22.x
+    Description: Mismo runtime que lambda-poseidon-me-prod (nodejs22.x). La entrega pide Node.js >= 20.
+  Arquitectura:
+    Type: String
+    Default: arm64
+    AllowedValues: [x86_64, arm64]
+    Description: Misma arquitectura que lambda-poseidon-me-prod (arm64).
+  QueueName:
+    Type: String
+    Default: poseidon-rndc-queue
+    Description: Nombre de la cola SQS principal del RNDC (debe existir; ver guia, seccion 4). De aqui salen la URL y el ARN.
+  Ambiente:
+    Type: String
+    Default: pruebas
+    AllowedValues: [pruebas]
+    Description: La guia exige RNDC en pruebas hasta aprobacion formal.
+
+Resources:
+  VehiculosFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: poseidon-vehiculos-prod
+      Description: Poseidon - maestro de vehiculos y sincronizacion con el RNDC (proceso 12)
+      # El codigo vive en este mismo proyecto (src/). `sam build` lo compila con esbuild en cada
+      # despliegue, asi que agregar un endpoint = editar src/ y volver a desplegar.
+      CodeUri: .
+      Handler: index.handler
+      Runtime: !Ref Runtime
+      Architectures: [!Ref Arquitectura]
+      MemorySize: 256
+      Timeout: 25
+      Layers:
+        - !Ref RdsCaLayerArn
+      VpcConfig:
+        SubnetIds: !Ref SubnetIds
+        SecurityGroupIds:
+          - !Ref SecurityGroupId
+      Environment:
+        Variables:
+          DB_PROXY_HOST: !Ref DbHost
+          DB_NAME: !Ref DbName
+          DB_APP_SECRET_ARN: !Ref DbAppSecretArn
+          NODE_EXTRA_CA_CERTS: /opt/certs/global-bundle.pem
+          RNDC_AMBIENTE: !Ref Ambiente
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          COGNITO_CLIENT_ID: !Ref CognitoClientId
+          RNDC_QUEUE_URL: !Sub https://sqs.${AWS::Region}.amazonaws.com/${AWS::AccountId}/${QueueName}
+          # Nunca definir POSEIDON_DEV, RNDC_PERMITIR_REF_LOCAL, DATABASE_URL_APP ni DATABASE_URL_SCHEDULER.
+      Policies:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+        - Statement:
+            - Sid: ReadAppDatabaseSecret
+              Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref DbAppSecretArn
+        - Statement:
+            - Sid: SendRndcQueue
+              Effect: Allow
+              Action: sqs:SendMessage   # el paquete usa SendMessageBatch; IAM lo autoriza con SendMessage
+              Resource: !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${QueueName}
+
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints: [src/handler/index.ts]
+        Format: esm
+        Target: es2022
+        Minify: true
+        Sourcemap: true
+        External: ['@aws-sdk/*']        # el SDK v3 ya viene en el runtime de Lambda
+        OutExtension: ['.js=.mjs']      # genera index.mjs (Handler: index.handler)
+        Banner: ["js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);"]
+
+  VehiculosLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/poseidon-vehiculos-prod
+      RetentionInDays: 30
+
+  # --- Integracion y rutas en la API existente (no se crea otra API) ---
+  VehiculosIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ApiId
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt VehiculosFunction.Arn
+      PayloadFormatVersion: '2.0'
+      TimeoutInMillis: 29000   # mayor que el timeout de la funcion (25 s)
+
+  # Rutas EXPLICITAS por metodo (no ANY): una ruta ANY con JWT tambien captura el OPTIONS del preflight
+  # CORS y responde 401. Sin ruta OPTIONS, la propia API atiende el preflight (CORS de la API).
+  # Si agregas un endpoint con otra ruta, agrega aqui su ruta (y mantenla bajo el mismo autorizador).
+  RutaListar:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiId
+      RouteKey: 'GET /v1/vehiculos'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AuthorizerId
+      Target: !Sub integrations/${VehiculosIntegration}
+
+  RutaCrear:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiId
+      RouteKey: 'POST /v1/vehiculos'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AuthorizerId
+      Target: !Sub integrations/${VehiculosIntegration}
+
+  RutaObtener:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiId
+      RouteKey: 'GET /v1/vehiculos/{id}'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AuthorizerId
+      Target: !Sub integrations/${VehiculosIntegration}
+
+  RutaEditar:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiId
+      RouteKey: 'PUT /v1/vehiculos/{id}'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AuthorizerId
+      Target: !Sub integrations/${VehiculosIntegration}
+
+  RutaDesactivar:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiId
+      RouteKey: 'DELETE /v1/vehiculos/{id}'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AuthorizerId
+      Target: !Sub integrations/${VehiculosIntegration}
+
+  RutaSincronizar:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiId
+      RouteKey: 'POST /v1/vehiculos/{id}/sincronizar'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AuthorizerId
+      Target: !Sub integrations/${VehiculosIntegration}
+
+  # Permiso de invocacion restringido a esta API y a estas rutas.
+  PermisoApiBase:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref VehiculosFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiId}/*/*/v1/vehiculos
+
+  PermisoApiProxy:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref VehiculosFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiId}/*/*/v1/vehiculos/*
+
+Outputs:
+  FunctionArn:
+    Value: !GetAtt VehiculosFunction.Arn
+  UrlBase:
+    Value: !Sub https://${ApiId}.execute-api.${AWS::Region}.amazonaws.com/v1/vehiculos

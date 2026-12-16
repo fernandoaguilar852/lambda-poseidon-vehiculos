@@ -1,0 +1,549 @@
+openapi: 3.0.3
+info:
+  title: Poseidon - API de Vehículos
+  version: 1.0.0
+  description: |
+    Contrato de la Lambda `poseidon-vehiculos-prod` (handler `index.handler`), expuesta en la API HTTP
+    `poseidon-api-prod`. Maestro de **vehículos** por empresa (tenant): tractocamiones, camiones y **remolques**
+    (`esRemolque = true`). Cada vehículo se identifica por su **placa** (única por empresa), tiene un propietario y un
+    tenedor (terceros) y, si no es remolque, los datos del motor y del SOAT.
+
+    **Catálogos.** Los campos `configuracion`, `marca`, `linea`, `combustible`, `color` y `carroceria` se envían como
+    **alias** del catálogo RNDC correspondiente y la API los traduce a código. **Si el catálogo no está cargado,
+    enviar uno de estos campos responde 400** ("no existe en el catálogo ..."). Se pueden consultar con
+    `GET /v1/catalogos/{categoria}`.
+
+    **Sincronización con el RNDC.** Cualquier cambio de datos (distinto de `activo`) deja el vehículo *pendiente de
+    sincronizar* (`rndcSincronizadoAt = null`). Se envía al RNDC con `POST /v1/vehiculos/{id}/sincronizar`
+    (proceso 12), que **encola** un trabajo en SQS procesado después por el worker. Esta lambda **publica en la cola SQS**.
+
+    **Autenticación.** Todas las rutas exigen un **ID token** de Cognito (`Authorization: Bearer <token>`), validado
+    por el autorizador JWT de API Gateway; el token debe traer `sub` y `custom:tenant_id`. La empresa se toma **solo**
+    del token. El usuario debe estar registrado y activo.
+
+    **Autorización por rol:** `consulta` < `despachador` < `admin`. Lectura: consulta o superior. Crear, editar y
+    sincronizar: despachador o superior. Desactivar: admin.
+
+    **Encabezados obligatorios:** `message-uuid` y `request-app-id`. Los `POST` exigen además `Idempotency-Key`.
+
+    **Formato de respuesta.** Siempre un objeto con `headers`, `messageResponse` y `data` (más `pagination` en el listado) o `errors`.
+  contact:
+    name: Hidrasoft S.A.S. - Equipo de desarrollo
+
+servers:
+  - url: https://5e8cpcgbwl.execute-api.us-east-1.amazonaws.com
+    description: Producción (ambiente RNDC de pruebas)
+
+security:
+  - cognitoIdToken: []
+
+tags:
+  - name: Vehículos
+    description: Maestro de vehículos
+  - name: Sincronización RNDC
+    description: Envío del vehículo al RNDC (proceso 12)
+
+paths:
+  /v1/vehiculos:
+    get:
+      tags: [Vehículos]
+      summary: Listar vehículos
+      description: |
+        Lista paginada ordenada por **placa**. **Por defecto solo trae vehículos activos** (`activo=true`).
+        `pageSize` y `pageNumber` son **obligatorios**. Rol mínimo: `consulta`.
+      operationId: listarVehiculos
+      parameters:
+        - $ref: '#/components/parameters/MessageUuid'
+        - $ref: '#/components/parameters/RequestAppId'
+        - name: pageSize
+          in: query
+          required: true
+          description: Registros por página (1 a 200).
+          schema: { type: integer, minimum: 1, maximum: 200, example: 20 }
+        - name: pageNumber
+          in: query
+          required: true
+          description: Número de página, desde 1.
+          schema: { type: integer, minimum: 1, example: 1 }
+        - name: placa
+          in: query
+          description: Placa **exacta** (se convierte a mayúsculas).
+          schema: { type: string, example: ABC123 }
+        - name: esRemolque
+          in: query
+          description: '`true` solo remolques; `false` solo vehículos con motor. Acepta `true/false`, `1/0`, `yes/no`.'
+          schema: { type: string, example: 'false' }
+        - name: soatVenceAntes
+          in: query
+          description: Solo vehículos cuyo SOAT vence en esa fecha o antes (inclusive).
+          schema: { type: string, format: date, example: '2027-06-30' }
+        - name: activo
+          in: query
+          description: Filtra por estado. Si se omite, `true`.
+          schema: { type: string, example: 'true' }
+        - name: sincronizado
+          in: query
+          description: '`true` = ya enviados al RNDC; `false` = pendientes de sincronizar. Si se omite, no filtra.'
+          schema: { type: string, example: 'false' }
+      responses:
+        '200':
+          description: Página de vehículos.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ListaVehiculos' }
+        '400': { $ref: '#/components/responses/SolicitudInvalida' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+    post:
+      tags: [Vehículos]
+      summary: Crear vehículo
+      description: |
+        Solo `placa` y `esRemolque` son obligatorios; el resto puede completarse después con `PUT`, pero **para
+        sincronizar con el RNDC deben estar completos** (ver `sincronizar`). `propietarioId` y `tenedorId`, si se
+        envían, deben ser terceros existentes y **activos**. Los campos de catálogo se validan contra el catálogo.
+        Rol mínimo: `despachador`.
+
+        **Idempotencia.** Reenviar la misma `Idempotency-Key` con el mismo cuerpo devuelve la respuesta original sin
+        crear otro vehículo; la misma clave con una solicitud distinta responde 409.
+      operationId: crearVehiculo
+      parameters:
+        - $ref: '#/components/parameters/MessageUuid'
+        - $ref: '#/components/parameters/RequestAppId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CrearVehiculo' }
+            examples:
+              minimo:
+                summary: Datos mínimos
+                value: { placa: ABC123, esRemolque: false }
+              completo:
+                summary: Vehículo con motor y SOAT
+                value:
+                  placa: ABC123
+                  esRemolque: false
+                  anioFabricacion: 2020
+                  pesoVacioKg: 9000
+                  propietarioId: 9c1d2c7e-6b3f-4d57-8a8e-2f3d5a1b7c90
+                  tenedorId: 9c1d2c7e-6b3f-4d57-8a8e-2f3d5a1b7c90
+                  soat: { aseguradoraNit: '860002400', numero: '123456789', vence: '2027-06-30' }
+      responses:
+        '201':
+          description: Vehículo creado (pendiente de sincronizar con el RNDC).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaVehiculo' }
+        '400':
+          description: |
+            Datos inválidos (placa mal formada, `esRemolque` ausente, año o peso fuera de rango, SOAT incompleto o con
+            fecha inválida, campos no permitidos), propietario o tenedor **inactivo**, valor que no existe en el
+            catálogo, o faltan `Idempotency-Key` / `message-uuid` / `request-app-id`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+              example:
+                headers: { httpStatusCode: 400, httpStatusDesc: BAD_REQUEST, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+                messageResponse: { responseCode: '400', responseMessage: Solicitud incorrecta, responseDetails: Los datos enviados son inválidos o están mal formateados. }
+                errors: [{ errorCode: '400', errorDetail: 'placa: placa inválida' }]
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404':
+          description: El propietario o el tenedor indicados no existen.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+              example:
+                headers: { httpStatusCode: 404, httpStatusDesc: NOT_FOUND, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+                messageResponse: { responseCode: '404', responseMessage: Recurso no encontrado, responseDetails: El recurso solicitado no existe o no está disponible. }
+                errors: [{ errorCode: '404', errorDetail: Propietario no encontrado }]
+        '409':
+          description: Ya existe un vehículo con esa placa, o la `Idempotency-Key` ya se usó con una solicitud distinta.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+  /v1/vehiculos/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdVehiculo'
+      - $ref: '#/components/parameters/MessageUuid'
+      - $ref: '#/components/parameters/RequestAppId'
+    get:
+      tags: [Vehículos]
+      summary: Obtener un vehículo
+      description: Devuelve el vehículo (activo o inactivo). Rol mínimo `consulta`.
+      operationId: obtenerVehiculo
+      responses:
+        '200':
+          description: Vehículo encontrado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaVehiculo' }
+        '400': { $ref: '#/components/responses/SolicitudInvalida' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/NoEncontrado' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+    put:
+      tags: [Vehículos]
+      summary: Editar o reactivar un vehículo
+      description: |
+        Edición **parcial**: solo se modifican los campos enviados; un campo opcional con `null` borra su valor.
+        **No se puede cambiar la placa.** `soat: null` borra los tres datos del SOAT. Por `PUT` solo se puede reactivar
+        (`activo: true`); para desactivar se usa `DELETE`. Cualquier cambio de datos (distinto de `activo`) deja el
+        vehículo pendiente de sincronizar. Rol mínimo `despachador`.
+      operationId: editarVehiculo
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EditarVehiculo' }
+            example:
+              anioFabricacion: 2021
+              soat: { aseguradoraNit: '860002400', numero: '987654321', vence: '2027-12-31' }
+      responses:
+        '200':
+          description: Vehículo actualizado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaVehiculo' }
+        '400':
+          description: Datos inválidos, campos no permitidos (incluye `placa`), activo=false (no admitido por PUT), propietario o tenedor inactivo, o valor inexistente en el catálogo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/NoEncontrado' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+    delete:
+      tags: [Vehículos]
+      summary: Desactivar un vehículo
+      description: |
+        Baja lógica (`activo = false`); no borra el registro. **Solo `admin`.** Se rechaza con 409 si el vehículo (como
+        vehículo o como remolque) está en un viaje abierto o en un manifiesto en estado `BORRADOR`, `EN_COLA` o
+        `RECHAZADO`.
+      operationId: desactivarVehiculo
+      responses:
+        '200':
+          description: Vehículo desactivado (se devuelve con activo=false).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaVehiculo' }
+        '400': { $ref: '#/components/responses/SolicitudInvalida' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/NoEncontrado' }
+        '409':
+          description: El vehículo está en un viaje o manifiesto abierto.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+              example:
+                headers: { httpStatusCode: 409, httpStatusDesc: CONFLICT, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+                messageResponse: { responseCode: '409', responseMessage: Conflicto de recursos, responseDetails: La operación genera un conflicto con el estado actual del recurso. }
+                errors: [{ errorCode: '409', errorDetail: El vehículo está en un viaje o manifiesto abierto }]
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+  /v1/vehiculos/{id}/sincronizar:
+    parameters:
+      - $ref: '#/components/parameters/IdVehiculo'
+      - $ref: '#/components/parameters/MessageUuid'
+      - $ref: '#/components/parameters/RequestAppId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [Sincronización RNDC]
+      summary: Sincronizar el vehículo con el RNDC
+      description: |
+        Registra el vehículo en el RNDC (proceso 12). **No envía en la misma llamada**: crea un trabajo en la cola SQS
+        que procesa el worker; el resultado se consulta después con `GET /v1/jobs/{id}`. Si el vehículo ya está al día
+        (nada cambió desde el último envío) responde 200 `YA_SINCRONIZADO` sin encolar. Sin cuerpo. Rol mínimo
+        `despachador`.
+
+        **Datos obligatorios para el RNDC.** Siempre: `configuracion`, `marca`, `anioFabricacion`, `pesoVacioKg`,
+        `propietarioId`, `tenedorId` y `carroceria`. Si **no** es remolque, además: `linea`, `combustible` y el SOAT
+        completo (`aseguradoraNit`, `numero`, `vence`). Un remolque no lleva motor ni SOAT. Si falta alguno, responde 409
+        con la lista de faltantes. El propietario y el tenedor deben existir y estar activos.
+
+        **Requisito:** la empresa debe tener configuración RNDC activa para el ambiente (tabla `tenant_rndc_config`);
+        si no, responde 422.
+      operationId: sincronizarVehiculo
+      responses:
+        '200':
+          description: El vehículo ya estaba sincronizado; no se encoló nada.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaYaSincronizado' }
+        '202':
+          description: Trabajo encolado (o reutilizado si ya había uno activo).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaJob' }
+        '400': { $ref: '#/components/responses/SolicitudInvalida' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404':
+          description: El vehículo, su propietario o su tenedor no existen.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '409':
+          description: El vehículo está inactivo, **faltan datos obligatorios para el RNDC**, el propietario o el tenedor están inactivos, o la `Idempotency-Key` ya se usó con una solicitud distinta.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+              example:
+                headers: { httpStatusCode: 409, httpStatusDesc: CONFLICT, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+                messageResponse: { responseCode: '409', responseMessage: Conflicto de recursos, responseDetails: La operación genera un conflicto con el estado actual del recurso. }
+                errors: [{ errorCode: '409', errorDetail: 'Faltan datos para registrar en el RNDC: configuracion, marca, carroceria' }]
+        '422':
+          description: El RNDC no está configurado para el ambiente de la empresa.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+components:
+  securitySchemes:
+    cognitoIdToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: ID token de Cognito (pool `us-east-1_YJdKEkmQ2`) con `sub` y `custom:tenant_id`. No usar access token.
+
+  parameters:
+    MessageUuid:
+      name: message-uuid
+      in: header
+      required: true
+      description: Identificador de la solicitud. Se devuelve en `headers.messageUuid` de la respuesta.
+      schema: { type: string, example: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101 }
+    RequestAppId:
+      name: request-app-id
+      in: header
+      required: true
+      description: Identificador de la aplicación que llama. Se devuelve en `headers.requestAppId`.
+      schema: { type: string, example: poseidon-front }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Clave única por operación (máx. 100 caracteres). Reutilizarla solo para reintentar la misma operación.
+      schema: { type: string, maxLength: 100, example: crear-vehiculo-001 }
+    IdVehiculo:
+      name: id
+      in: path
+      required: true
+      description: UUID del vehículo. Un id mal formado se responde igual que uno inexistente (404).
+      schema: { type: string, format: uuid }
+
+  schemas:
+    Soat:
+      type: object
+      additionalProperties: false
+      required: [aseguradoraNit, numero, vence]
+      description: Datos del SOAT; los tres campos son obligatorios. No aplica a remolques.
+      properties:
+        aseguradoraNit: { type: string, minLength: 1, maxLength: 200, example: '860002400' }
+        numero: { type: string, minLength: 1, maxLength: 200 }
+        vence: { type: string, format: date, description: Vencimiento del SOAT (AAAA-MM-DD). }
+
+    CrearVehiculo:
+      type: object
+      additionalProperties: false
+      required: [placa, esRemolque]
+      properties:
+        placa:
+          type: string
+          pattern: '^[A-Z]{1,3}\d{3,5}$'
+          description: Placa; se recorta y se convierte a mayúsculas antes de validar. Única por empresa.
+          example: ABC123
+        esRemolque: { type: boolean, description: '`true` si es un remolque (sin motor ni SOAT).' }
+        configuracion: { type: string, nullable: true, description: Alias del catálogo `configuracion_vehiculo`. }
+        marca: { type: string, nullable: true, description: Alias del catálogo `marca`. }
+        linea: { type: string, nullable: true, description: Alias del catálogo `linea`. No aplica a remolques. }
+        anioFabricacion: { type: integer, nullable: true, minimum: 1950, maximum: 2100 }
+        propietarioId: { type: string, format: uuid, nullable: true, description: Tercero propietario (debe existir y estar activo). }
+        tenedorId: { type: string, format: uuid, nullable: true, description: Tercero tenedor (debe existir y estar activo). }
+        combustible: { type: string, nullable: true, description: Alias del catálogo `combustible`. No aplica a remolques. }
+        pesoVacioKg: { type: number, nullable: true, minimum: 1, maximum: 99999999 }
+        color: { type: string, nullable: true, description: Alias del catálogo `color`. }
+        carroceria: { type: string, nullable: true, description: Alias del catálogo `carroceria`. }
+        soat:
+          allOf:
+            - $ref: '#/components/schemas/Soat'
+          nullable: true
+
+    EditarVehiculo:
+      type: object
+      additionalProperties: false
+      description: Todos los campos son opcionales; solo se cambian los enviados. No admite `placa`.
+      properties:
+        esRemolque: { type: boolean }
+        configuracion: { type: string, nullable: true }
+        marca: { type: string, nullable: true }
+        linea: { type: string, nullable: true }
+        anioFabricacion: { type: integer, nullable: true, minimum: 1950, maximum: 2100 }
+        propietarioId: { type: string, format: uuid, nullable: true }
+        tenedorId: { type: string, format: uuid, nullable: true }
+        combustible: { type: string, nullable: true }
+        pesoVacioKg: { type: number, nullable: true, minimum: 1, maximum: 99999999 }
+        color: { type: string, nullable: true }
+        carroceria: { type: string, nullable: true }
+        soat:
+          allOf:
+            - $ref: '#/components/schemas/Soat'
+          nullable: true
+        activo:
+          type: boolean
+          enum: [true]
+          description: Solo admite `true` (reactivar). Para desactivar use DELETE.
+
+    SoatVista:
+      type: object
+      nullable: true
+      description: Datos del SOAT, o `null` si el vehículo no tiene SOAT registrado.
+      properties:
+        aseguradoraNit: { type: string, nullable: true }
+        numero: { type: string }
+        vence: { type: string, format: date, nullable: true }
+
+    Vehiculo:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        placa: { type: string, example: ABC123 }
+        esRemolque: { type: boolean }
+        configuracion: { type: string, nullable: true, description: Alias del catálogo. }
+        marca: { type: string, nullable: true }
+        linea: { type: string, nullable: true }
+        anioFabricacion: { type: integer, nullable: true }
+        propietarioId: { type: string, format: uuid, nullable: true }
+        tenedorId: { type: string, format: uuid, nullable: true }
+        combustible: { type: string, nullable: true }
+        pesoVacioKg: { type: number, nullable: true }
+        color: { type: string, nullable: true }
+        carroceria: { type: string, nullable: true }
+        soat: { $ref: '#/components/schemas/SoatVista' }
+        activo: { type: boolean }
+        rndcSincronizadoAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Cuándo se sincronizó con el RNDC. `null` = pendiente de sincronizar.
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    EncabezadoRespuesta:
+      type: object
+      properties:
+        httpStatusCode: { type: integer, example: 200 }
+        httpStatusDesc: { type: string, example: OK }
+        messageUuid: { type: string, description: Eco del encabezado `message-uuid`. }
+        requestAppId: { type: string, description: Eco del encabezado `request-app-id`. }
+        requestDatetime: { type: string, format: date-time }
+
+    MensajeRespuesta:
+      type: object
+      properties:
+        responseCode: { type: string, example: '200' }
+        responseMessage: { type: string, example: Operación exitosa }
+        responseDetails: { type: string, example: La solicitud se procesó correctamente. }
+
+    Paginacion:
+      type: object
+      properties:
+        totalElement: { type: integer, description: Total de registros que cumplen el filtro. }
+        pageSize: { type: integer }
+        pageNumber: { type: integer }
+        hasMoreElements: { type: boolean }
+
+    ListaVehiculos:
+      type: object
+      properties:
+        headers: { $ref: '#/components/schemas/EncabezadoRespuesta' }
+        messageResponse: { $ref: '#/components/schemas/MensajeRespuesta' }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Vehiculo' }
+        pagination: { $ref: '#/components/schemas/Paginacion' }
+
+    RespuestaVehiculo:
+      type: object
+      properties:
+        headers: { $ref: '#/components/schemas/EncabezadoRespuesta' }
+        messageResponse: { $ref: '#/components/schemas/MensajeRespuesta' }
+        data: { $ref: '#/components/schemas/Vehiculo' }
+
+    RespuestaYaSincronizado:
+      type: object
+      properties:
+        headers: { $ref: '#/components/schemas/EncabezadoRespuesta' }
+        messageResponse: { $ref: '#/components/schemas/MensajeRespuesta' }
+        data:
+          type: object
+          properties:
+            estado: { type: string, enum: [YA_SINCRONIZADO] }
+
+    RespuestaJob:
+      type: object
+      properties:
+        headers: { $ref: '#/components/schemas/EncabezadoRespuesta' }
+        messageResponse: { $ref: '#/components/schemas/MensajeRespuesta' }
+        data:
+          type: object
+          properties:
+            jobId: { type: string, format: uuid, description: 'Identificador del trabajo; consultar con GET /v1/jobs/{id}.' }
+            estado: { type: string, enum: [EN_COLA, PROCESANDO, ERROR_REINTENTABLE], description: Estado del trabajo al encolarse o el del trabajo activo reutilizado. }
+
+    ErrorItem:
+      type: object
+      properties:
+        errorCode: { type: string, example: '400' }
+        errorDetail: { type: string, description: 'Mensaje legible. En validación incluye el campo, ej. `placa: placa inválida`; con varios campos inválidos viene un elemento por error.' }
+
+    RespuestaError:
+      type: object
+      properties:
+        headers: { $ref: '#/components/schemas/EncabezadoRespuesta' }
+        messageResponse: { $ref: '#/components/schemas/MensajeRespuesta' }
+        errors:
+          type: array
+          items: { $ref: '#/components/schemas/ErrorItem' }
+
+  responses:
+    SolicitudInvalida:
+      description: Parámetros inválidos (por ejemplo falta `pageSize`/`pageNumber` o `soatVenceAntes` mal formado) o faltan los encabezados `message-uuid` / `request-app-id` / `Idempotency-Key`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }
+    NoAutenticado:
+      description: Token ausente, vencido o sin `custom:tenant_id` (API Gateway responde `{"message":"Unauthorized"}` si el JWT es inválido).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }
+    Prohibido:
+      description: El usuario no está registrado o está inactivo, o su rol no alcanza para la operación.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }
+    NoEncontrado:
+      description: El vehículo no existe (o el id está mal formado).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }
+          example:
+            headers: { httpStatusCode: 404, httpStatusDesc: NOT_FOUND, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+            messageResponse: { responseCode: '404', responseMessage: Recurso no encontrado, responseDetails: El recurso solicitado no existe o no está disponible. }
+            errors: [{ errorCode: '404', errorDetail: Vehículo no encontrado }]
+    ErrorInterno:
+      description: Error inesperado. El detalle no se expone al cliente (revisar CloudWatch con el `messageUuid`).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }

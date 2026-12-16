@@ -1,0 +1,305 @@
+{
+  "info": {
+    "name": "Poseidon - Vehiculos",
+    "description": "Coleccion de la lambda de vehiculos. Importar tambien poseidon.postman_environment.json y completar refreshToken (ver README). El ID token se renueva solo. Variable vehiculoId = id del vehiculo para las peticiones 4 a 7.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{idToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Renueva el ID token automaticamente con el refresh token (Cognito REFRESH_TOKEN_AUTH).",
+          "const exp = Number(pm.environment.get('idTokenExp') || 0);",
+          "const vigente = pm.environment.get('idToken') && Date.now() < exp - 60000;",
+          "if (!vigente) {",
+          "  if (!pm.environment.get('refreshToken')) {",
+          "    console.error('Falta la variable de entorno refreshToken (ver README, seccion Postman).');",
+          "  } else {",
+          "    pm.sendRequest({",
+          "      url: 'https://cognito-idp.' + pm.environment.get('region') + '.amazonaws.com/',",
+          "      method: 'POST',",
+          "      header: {",
+          "        'Content-Type': 'application/x-amz-json-1.1',",
+          "        'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth'",
+          "      },",
+          "      body: { mode: 'raw', raw: JSON.stringify({",
+          "        AuthFlow: 'REFRESH_TOKEN_AUTH',",
+          "        ClientId: pm.environment.get('clientId'),",
+          "        AuthParameters: { REFRESH_TOKEN: pm.environment.get('refreshToken') }",
+          "      }) }",
+          "    }, function (err, res) {",
+          "      if (err || res.code !== 200) {",
+          "        console.error('No se pudo renovar el token:', err || res.text());",
+          "      } else {",
+          "        const r = res.json().AuthenticationResult;",
+          "        pm.environment.set('idToken', r.IdToken);",
+          "        pm.environment.set('idTokenExp', String(Date.now() + r.ExpiresIn * 1000));",
+          "      }",
+          "    });",
+          "  }",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Listar vehiculos",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/vehiculos?pageSize=20&pageNumber=1",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "vehiculos"
+          ],
+          "query": [
+            {
+              "key": "pageSize",
+              "value": "20"
+            },
+            {
+              "key": "pageNumber",
+              "value": "1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "2. Vehiculos con SOAT por vencer",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/vehiculos?pageSize=20&pageNumber=1&soatVenceAntes=2027-06-30&esRemolque=false",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "vehiculos"
+          ],
+          "query": [
+            {
+              "key": "pageSize",
+              "value": "20"
+            },
+            {
+              "key": "pageNumber",
+              "value": "1"
+            },
+            {
+              "key": "soatVenceAntes",
+              "value": "2027-06-30"
+            },
+            {
+              "key": "esRemolque",
+              "value": "false"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "3. Crear vehiculo (datos minimos)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/vehiculos",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "vehiculos"
+          ],
+          "query": []
+        },
+        "description": "Solo placa y esRemolque son obligatorios. Los campos de catalogo (configuracion, marca, linea, combustible, color, carroceria) dan 400 mientras los catalogos esten vacios. Para sincronizar con el RNDC hacen falta ademas propietarioId y tenedorId (terceros activos) y los datos del RNDC completos.",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"placa\": \"ABC123\",\n  \"esRemolque\": false,\n  \"anioFabricacion\": 2020,\n  \"pesoVacioKg\": 9000,\n  \"soat\": {\n    \"aseguradoraNit\": \"860002400\",\n    \"numero\": \"123456789\",\n    \"vence\": \"2027-06-30\"\n  }\n}"
+        }
+      }
+    },
+    {
+      "name": "4. Obtener vehiculo",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/vehiculos/{{vehiculoId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "vehiculos",
+            "{{vehiculoId}}"
+          ],
+          "query": []
+        }
+      }
+    },
+    {
+      "name": "5. Editar vehiculo",
+      "request": {
+        "method": "PUT",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/vehiculos/{{vehiculoId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "vehiculos",
+            "{{vehiculoId}}"
+          ],
+          "query": []
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"anioFabricacion\": 2021\n}"
+        }
+      }
+    },
+    {
+      "name": "6. Desactivar vehiculo (solo admin)",
+      "request": {
+        "method": "DELETE",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/vehiculos/{{vehiculoId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "vehiculos",
+            "{{vehiculoId}}"
+          ],
+          "query": []
+        }
+      }
+    },
+    {
+      "name": "7. Sincronizar con el RNDC",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{$guid}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/vehiculos/{{vehiculoId}}/sincronizar",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "vehiculos",
+            "{{vehiculoId}}",
+            "sincronizar"
+          ],
+          "query": []
+        },
+        "description": "Encola el envio al RNDC (proceso 12). Responde 409 con la lista de datos faltantes si el vehiculo esta incompleto, y 422 si la empresa no tiene RNDC configurado."
+      }
+    }
+  ]
+}
